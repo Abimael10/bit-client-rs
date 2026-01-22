@@ -74,5 +74,5 @@ cargo test
 
 <br/>
 <div align="center">
-  <code>┌∩┐(◣_◢)┌∩┐ ··· Built with love by Juan Abimael Santos Castillo ··· ┌∩┐(◣_◢)┌∩┐</code>
+  <code> ··· Built with love by Juan Abimael Santos Castillo ··· </code>
 </div>
