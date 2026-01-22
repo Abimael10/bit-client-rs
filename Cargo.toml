@@ -1,6 +1,6 @@
 [package]
 name = "bit-client-rs"
-author = "Juan Abimael Santos Castillo"
+authors = ["Juan Abimael Santos Castillo"]
 version = "0.1.0"
 edition = "2021"
 
