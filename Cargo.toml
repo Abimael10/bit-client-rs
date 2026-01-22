@@ -1,0 +1,22 @@
+[package]
+name = "bit-client-rs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sha-1 = "0.10"
+hex = "0.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_bencode = "0.2"
+serde_bytes = "0.11"
+reqwest = { version = "0.11", features = ["json", "blocking"] }
+tokio = { version = "1.0", features = ["full"] }
+thiserror = "1.0"
+log = "0.4"
+env_logger = "0.10"
+byteorder = "1.4"
+url = "2.0"
+async-std = "1.12"
+futures = "0.3"
+async-channel = "1.9"
