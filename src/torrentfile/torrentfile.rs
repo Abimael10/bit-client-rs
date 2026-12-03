@@ -7,6 +7,67 @@ use std::path::Path;
 
 use crate::{p2p::Torrent, peers::Peer, dht::DhtClient, BitTorrentError};
 
+fn parse_tracker_response(bytes: &[u8]) -> Result<Vec<Peer>, BitTorrentError> {
+    use serde_bencode::value::Value;
+
+    let Value::Dict(mut response) = de::from_bytes(bytes)
+        .map_err(|e| BitTorrentError::ParseError(e.to_string()))?
+    else {
+        return Err(BitTorrentError::ProtocolError(
+            "Tracker response is not a dictionary".to_string(),
+        ));
+    };
+
+    if let Some(Value::Bytes(reason)) = response.remove(b"failure reason".as_slice()) {
+        return Err(BitTorrentError::ProtocolError(format!(
+            "Tracker failure: {}",
+            String::from_utf8_lossy(&reason)
+        )));
+    }
+
+    match response.remove(b"peers".as_slice()) {
+        Some(Value::Bytes(bytes)) => {
+            Peer::unmarshal(&bytes).map_err(|e| BitTorrentError::ParseError(e.to_string()))
+        }
+        Some(Value::List(entries)) => entries
+            .into_iter()
+            .map(|entry| {
+                let Value::Dict(mut fields) = entry else {
+                    return Err(BitTorrentError::ParseError(
+                        "Tracker peer is not a dictionary".to_string(),
+                    ));
+                };
+                let ip = match fields.remove(b"ip".as_slice()) {
+                    Some(Value::Bytes(ip)) => String::from_utf8(ip)
+                        .ok()
+                        .and_then(|ip| ip.parse().ok())
+                        .ok_or_else(|| BitTorrentError::ParseError(
+                            "Tracker peer has an invalid IP address".to_string(),
+                        ))?,
+                    _ => return Err(BitTorrentError::ParseError(
+                        "Tracker peer has no IP address".to_string(),
+                    )),
+                };
+                let port = match fields.remove(b"port".as_slice()) {
+                    Some(Value::Int(port)) => u16::try_from(port)
+                        .ok()
+                        .filter(|port| *port != 0)
+                        .ok_or_else(|| BitTorrentError::ParseError(
+                            "Tracker peer has an invalid port".to_string(),
+                        ))?,
+                    _ => return Err(BitTorrentError::ParseError(
+                        "Tracker peer has no port".to_string(),
+                    )),
+                };
+                Ok(Peer::new(ip, port))
+            })
+            .collect(),
+        _ => Err(BitTorrentError::ProtocolError(
+            "Tracker response has no supported peers value".to_string(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TorrentFile {
     pub announce: String,
@@ -120,43 +181,17 @@ impl TorrentFile {
         let response_bytes = response.bytes()
             .map_err(|e| BitTorrentError::NetworkError(e.to_string()))?;
 
-        // Parse the bencoded response (same as before)
-        let tracker_resp: serde_bencode::value::Value = de::from_bytes(&response_bytes)
-            .map_err(|e| BitTorrentError::ParseError(e.to_string()))?;
-
-        // The tracker response should be a dictionary
-        if let serde_bencode::value::Value::Dict(items) = tracker_resp {
-            // Look for the "peers" key
-            for (key_bytes, value) in items {
-                // Check if this is the "peers" key
-                if String::from_utf8_lossy(&key_bytes) == "peers" {
-                    // The value should be the peer data as bytes
-                    if let serde_bencode::value::Value::Bytes(peers_data) = value {
-                        let mut peers = Peer::unmarshal(&peers_data)
-                            .map_err(|e| BitTorrentError::ParseError(e.to_string()))?;
-
-                        // If we have few peers from the tracker, try to supplement with DHT
-                        if peers.len() < 10 {
-                            if let Ok(dht_peers) = self.request_peers_from_dht() {
-                                // Avoid duplicates
-                                for dht_peer in dht_peers {
-                                    if !peers.contains(&dht_peer) {
-                                        peers.push(dht_peer);
-                                    }
-                                }
-                            }
-                        }
-
-                        return Ok(peers);
-                    } else {
-                        return Err(BitTorrentError::ProtocolError("Peers value is not in byte format".to_string()));
+        let mut peers = parse_tracker_response(&response_bytes)?;
+        if peers.len() < 10 {
+            if let Ok(dht_peers) = self.request_peers_from_dht() {
+                for dht_peer in dht_peers {
+                    if !peers.contains(&dht_peer) {
+                        peers.push(dht_peer);
                     }
                 }
             }
-            return Err(BitTorrentError::ProtocolError("Peers key not found in tracker response".to_string()));
-        } else {
-            return Err(BitTorrentError::ProtocolError("Tracker response is not a dictionary".to_string()));
         }
+        Ok(peers)
     }
 
     async fn request_peers_async(&self, peer_id: [u8; 20]) -> Result<Vec<Peer>, BitTorrentError> {
@@ -183,43 +218,17 @@ impl TorrentFile {
         let response_bytes = response.bytes().await
             .map_err(|e| BitTorrentError::NetworkError(e.to_string()))?;
 
-        // Parse the bencoded response (same as before)
-        let tracker_resp: serde_bencode::value::Value = de::from_bytes(&response_bytes)
-            .map_err(|e| BitTorrentError::ParseError(e.to_string()))?;
-
-        // The tracker response should be a dictionary
-        if let serde_bencode::value::Value::Dict(items) = tracker_resp {
-            // Look for the "peers" key
-            for (key_bytes, value) in items {
-                // Check if this is the "peers" key
-                if String::from_utf8_lossy(&key_bytes) == "peers" {
-                    // The value should be the peer data as bytes
-                    if let serde_bencode::value::Value::Bytes(peers_data) = value {
-                        let mut peers = Peer::unmarshal(&peers_data)
-                            .map_err(|e| BitTorrentError::ParseError(e.to_string()))?;
-
-                        // If we have few peers from the tracker, try to supplement with DHT
-                        if peers.len() < 10 {
-                            if let Ok(dht_peers) = self.request_peers_from_dht_async().await {
-                                // Avoid duplicates
-                                for dht_peer in dht_peers {
-                                    if !peers.contains(&dht_peer) {
-                                        peers.push(dht_peer);
-                                    }
-                                }
-                            }
-                        }
-
-                        return Ok(peers);
-                    } else {
-                        return Err(BitTorrentError::ProtocolError("Peers value is not in byte format".to_string()));
+        let mut peers = parse_tracker_response(&response_bytes)?;
+        if peers.len() < 10 {
+            if let Ok(dht_peers) = self.request_peers_from_dht_async().await {
+                for dht_peer in dht_peers {
+                    if !peers.contains(&dht_peer) {
+                        peers.push(dht_peer);
                     }
                 }
             }
-            return Err(BitTorrentError::ProtocolError("Peers key not found in tracker response".to_string()));
-        } else {
-            return Err(BitTorrentError::ProtocolError("Tracker response is not a dictionary".to_string()));
         }
+        Ok(peers)
     }
 
     async fn request_peers_from_dht_async(&self) -> Result<Vec<Peer>, BitTorrentError> {
@@ -400,5 +409,57 @@ impl BencodeTorrent {
             length: self.info.length,
             name: self.info.name,
         })
+    }
+}
+
+#[cfg(test)]
+mod tracker_response_tests {
+    use super::parse_tracker_response;
+    use crate::peers::Peer;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn parses_compact_and_dictionary_peers() {
+        let compact = b"d5:peers6:\x7f\x00\x00\x01\x1a\xe1e";
+        assert_eq!(
+            parse_tracker_response(compact).unwrap(),
+            vec![Peer::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6881)]
+        );
+
+        let dictionary_v4 = b"d5:peersld2:ip9:192.0.2.14:porti6881eeee";
+        assert_eq!(
+            parse_tracker_response(dictionary_v4).unwrap(),
+            vec![Peer::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 6881)]
+        );
+
+        let dictionary_v6 = b"d5:peersld2:ip3:::14:porti6882eeee";
+        assert_eq!(
+            parse_tracker_response(dictionary_v6).unwrap(),
+            vec![Peer::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6882)]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_peer_entries() {
+        let invalid: [&[u8]; 5] = [
+            b"d5:peers5:abcdee",
+            b"d5:peersld4:porti80eeee",
+            b"d5:peersld2:ip3:bad4:porti80eeee",
+            b"d5:peersld2:ip9:192.0.2.14:porti0eeee",
+            b"d5:peersld2:ip9:192.0.2.14:porti65536eeee",
+        ];
+        for response in invalid {
+            assert!(parse_tracker_response(response).is_err());
+        }
+    }
+
+    #[test]
+    fn reports_tracker_failure_reason() {
+        let response =
+            b"d14:failure reason63:Requested download is not authorized for use with this tracker.e";
+        let error = parse_tracker_response(response).unwrap_err();
+        assert!(error.to_string().contains(
+            "Requested download is not authorized for use with this tracker"
+        ));
     }
 }
